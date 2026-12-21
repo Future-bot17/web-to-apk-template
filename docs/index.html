@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTML ke APK</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root { color-scheme: light dark; --bg:#eef1f4; --card:#fff; --ink:#15202b; --muted:#5b6876; --line:#d5dce3; --accent:#0f766e; --ok:#166534; --err:#b42318; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0e1419; --card:#18212b; --ink:#e7edf3; --muted:#93a1b0; --line:#2a3644; --accent:#2dd4bf; --ok:#4ade80; --err:#f97066; } }
+body { margin:0; background:var(--bg); color:var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; line-height:1.5; }
+main { max-width:480px; margin:0 auto; padding:28px 18px 40px; }
+h1 { font-size:1.5rem; margin:0 0 6px; }
+.lede { color:var(--muted); margin:0 0 20px; font-size:.95rem; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:0 0 12px; }
+label { display:block; font-weight:600; margin-bottom:6px; }
+.hint { color:var(--muted); font-size:.85rem; margin:6px 0 0; }
+input[type=text], input[type=password] { width:100%; padding:10px; font:inherit; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); }
+input[type=file] { width:100%; font:inherit; font-size:.92rem; color:var(--ink); }
+button { width:100%; padding:14px; border:0; border-radius:10px; background:var(--accent); color:#fff; font:inherit; font-weight:600; font-size:1rem; cursor:pointer; margin-top:8px; }
+button:disabled { opacity:.45; }
+#msg { min-height:1.5em; margin:14px 2px 0; font-size:.95rem; }
+#msg.ok { color:var(--ok); } #msg.err { color:var(--err); }
+#out a { display:block; text-align:center; margin-top:12px; padding:14px; border-radius:10px; background:var(--ink); color:var(--bg); text-decoration:none; font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+<h1>HTML ke APK</h1>
+<p class="lede">Build APK lewat GitHub Actions di repo web-to-apk-template.</p>
+
+<div class="card">
+<label for="token">Token GitHub</label>
+<input type="password" id="token" autocomplete="off">
+<p class="hint">Disimpan hanya di browser HP ini.</p>
+</div>
+
+<div class="card">
+<label for="name">Nama aplikasi</label>
+<input type="text" id="name" maxlength="30">
+</div>
+
+<div class="card">
+<label for="src">File web</label>
+<input type="file" id="src" accept=".html,.htm,.zip,text/html,application/zip">
+<p class="hint">Satu file .html, atau .zip yang berisi index.html.</p>
+</div>
+
+<div class="card">
+<label for="icon">Ikon (opsional)</label>
+<input type="file" id="icon" accept="image/png">
+<p class="hint">PNG persegi, idealnya 512x512.</p>
+</div>
+
+<button id="go">Buat APK</button>
+<p id="msg" role="status"></p>
+<div id="out"></div>
+</main>
+
+<script>
+const OWNER = 'Future-bot17', REPO = 'web-to-apk-template', BRANCH = 'main';
+const API = 'https://api.github.com';
+const base = `/repos/${OWNER}/${REPO}`;
+const $ = id => document.getElementById(id);
+const tokenIn = $('token'), nameIn = $('name'), srcIn = $('src'), iconIn = $('icon'), go = $('go'), msg = $('msg'), out = $('out');
+
+tokenIn.value = localStorage.getItem('gh-token') || '';
+nameIn.value = localStorage.getItem('gh-name') || '';
+
+function say(text, cls) { msg.textContent = text; msg.className = cls || ''; }
+
+async function gh(path, opts = {}) {
+  const res = await fetch(API + path, {
+    ...opts,
+    headers: {
+      'Authorization': 'Bearer ' + tokenIn.value.trim(),
+      'Accept': 'application/vnd.github+json',
+      'Content-Type': 'application/json'
+    }
+  });
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.json()).message || ''; } catch (e) {}
+    throw new Error('GitHub ' + res.status + (detail ? ': ' + detail : ''));
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+function toBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+async function siteZip(file) {
+  const zip = new JSZip();
+  if (/\.zip$/i.test(file.name)) {
+    const z = await JSZip.loadAsync(await file.arrayBuffer());
+    const names = Object.keys(z.files).filter(n => !z.files[n].dir);
+    const idx = names.filter(n => n === 'index.html' || n.endsWith('/index.html')).sort((a, b) => a.length - b.length)[0];
+    if (!idx) throw new Error('ZIP harus berisi index.html.');
+    const prefix = idx.slice(0, idx.length - 'index.html'.length);
+    for (const n of names) {
+      if (n.startsWith(prefix)) zip.file(n.slice(prefix.length), await z.files[n].async('uint8array'));
+    }
+  } else {
+    zip.file('index.html', new Uint8Array(await file.arrayBuffer()));
+  }
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+}
+
+async function exists(path) {
+  try { await gh(`${base}/contents/${path}?ref=${BRANCH}`); return true; }
+  catch (e) { return false; }
+}
+
+// Semua file dikirim dalam satu commit, supaya hanya memicu satu build
+async function commitFiles(files) {
+  const ref = await gh(`${base}/git/ref/heads/${BRANCH}`);
+  const parent = ref.object.sha;
+  const parentCommit = await gh(`${base}/git/commits/${parent}`);
+  const tree = [];
+  for (const f of files) {
+    if (f.content === null) {
+      tree.push({ path: f.path, mode: '100644', type: 'blob', sha: null });
+    } else {
+      const blob = await gh(`${base}/git/blobs`, { method: 'POST', body: JSON.stringify({ content: f.content, encoding: 'base64' }) });
+      tree.push({ path: f.path, mode: '100644', type: 'blob', sha: blob.sha });
+    }
+  }
+  const newTree = await gh(`${base}/git/trees`, { method: 'POST', body: JSON.stringify({ base_tree: parentCommit.tree.sha, tree }) });
+  const commit = await gh(`${base}/git/commits`, { method: 'POST', body: JSON.stringify({ message: 'Build APK dari halaman web', tree: newTree.sha, parents: [parent] }) });
+  await gh(`${base}/git/refs/heads/${BRANCH}`, { method: 'PATCH', body: JSON.stringify({ sha: commit.sha }) });
+  return commit.sha;
+}
+
+async function findRun(sha) {
+  for (let i = 0; i < 12; i++) {
+    await new Promise(r => setTimeout(r, 5000));
+    const data = await gh(`${base}/actions/runs?per_page=10`);
+    const run = data.workflow_runs.find(r => r.head_sha === sha);
+    if (run) return run.html_url;
+  }
+  return null;
+}
+
+go.onclick = async () => {
+  const token = tokenIn.value.trim();
+  const name = nameIn.value.trim();
+  const file = srcIn.files[0];
+  if (!token) return say('Isi token GitHub dulu.', 'err');
+  if (!name) return say('Isi nama aplikasi.', 'err');
+  if (!file) return say('Pilih file HTML atau ZIP.', 'err');
+  localStorage.setItem('gh-token', token);
+  localStorage.setItem('gh-name', name);
+  go.disabled = true;
+  out.textContent = '';
+  try {
+    say('Menyiapkan file...');
+    const files = [
+      { path: 'input/site.zip', content: toBase64(await siteZip(file)) },
+      { path: 'input/name.txt', content: toBase64(new TextEncoder().encode(name)) }
+    ];
+    const icon = iconIn.files[0];
+    if (icon) {
+      files.push({ path: 'input/icon.png', content: toBase64(new Uint8Array(await icon.arrayBuffer())) });
+    } else if (await exists('input/icon.png')) {
+      files.push({ path: 'input/icon.png', content: null });
+    }
+    say('Mengirim ke GitHub...');
+    const sha = await commitFiles(files);
+    say('Menunggu build dimulai...');
+    const link = await findRun(sha);
+    if (link) {
+      const a = document.createElement('a');
+      a.href = link;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = 'Buka build di GitHub';
+      out.appendChild(a);
+      say('Build dimulai. Setelah hijau, unduh app-debug dari Artifacts.', 'ok');
+    } else {
+      say('Commit terkirim, tapi build belum terlihat. Cek tab Actions di repo.', 'err');
+    }
+  } catch (e) {
+    say('Gagal: ' + e.message, 'err');
+  } finally {
+    go.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
